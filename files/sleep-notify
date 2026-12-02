@@ -9,11 +9,9 @@ POLL=5
 mkdir -p "$(dirname "$STATE")"
 last=$(cat "$STATE" 2>/dev/null || echo 0)
 
-is_locked() {
-    gdbus call --session --dest org.gnome.ScreenSaver \
-        --object-path /org/gnome/ScreenSaver \
-        --method org.gnome.ScreenSaver.GetActive 2>/dev/null | grep -q true
-}
+LIB=${SESSION_LIB:-/usr/local/lib/suspend-then-hibernate/session-lib.sh}
+# shellcheck source=session-lib.sh
+. "$LIB" || exit 1   # is_locked for GNOME and COSMIC
 
 fmt_dur() { printf '%dh %02dm' $(($1 / 3600)) $(($1 % 3600 / 60)); }
 

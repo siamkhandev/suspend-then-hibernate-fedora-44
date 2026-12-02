@@ -2,28 +2,23 @@
 # On battery, suspend when the screen is locked and idle for DELAY seconds.
 # If woken while still locked (e.g. by an external keyboard/mouse) and left
 # untouched, it suspends again after DELAY seconds.
+# Works on GNOME and COSMIC (see session-lib.sh).
 
 DELAY=30   # seconds
 POLL=5     # seconds between checks
 
-is_locked() {
-    gdbus call --session --dest org.gnome.ScreenSaver \
-        --object-path /org/gnome/ScreenSaver \
-        --method org.gnome.ScreenSaver.GetActive 2>/dev/null | grep -q true
-}
+LIB=${SESSION_LIB:-/usr/local/lib/suspend-then-hibernate/session-lib.sh}
+# shellcheck source=session-lib.sh
+. "$LIB" || exit 1
 
-on_battery() {
-    # Needs a battery (desktops have none), and no mains adapter online.
-    grep -qx Battery /sys/class/power_supply/*/type 2>/dev/null &&
-        ! grep -qx 1 /sys/class/power_supply/*/online 2>/dev/null
-}
+if [ "$DESKTOP" = unknown ]; then
+    echo "lock-sleep: unsupported desktop '${XDG_CURRENT_DESKTOP:-}', exiting" >&2
+    exit 0
+fi
 
-idle_ms() {
-    gdbus call --session --dest org.gnome.Mutter.IdleMonitor \
-        --object-path /org/gnome/Mutter/IdleMonitor/Core \
-        --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null |
-        grep -oE '[0-9]+' | tail -1
-}
+idle_start "$DELAY"
+trap 'idle_stop; exit 0' TERM INT
+trap 'idle_stop' EXIT
 
 # Wall-clock time of the last lock or resume; we wait DELAY seconds after it
 # so a wake without input (idle counter not reset) doesn't re-suspend instantly.
@@ -35,15 +30,17 @@ while sleep "$POLL"; do
     # A big jump in wall-clock time means the system was just asleep.
     (( now - prev > POLL + 10 )) && armed_at=$now
     prev=$now
+    idle_check
 
-    if ! is_locked || ! on_battery; then
+    # On COSMIC also skip sessions that are switched away (another user in
+    # front); GNOME keeps its original behaviour.
+    if ! is_locked || ! on_battery || { [ "$DESKTOP" = cosmic ] && ! session_active; }; then
         armed_at=0
         continue
     fi
     (( armed_at == 0 )) && armed_at=$now
 
-    idle=$(idle_ms)
-    if (( now - armed_at >= DELAY && ${idle:-0} >= DELAY * 1000 )); then
+    if (( now - armed_at >= DELAY )) && is_idle; then
         systemctl suspend
         # Give the suspend time to happen before checking again.
         sleep 10

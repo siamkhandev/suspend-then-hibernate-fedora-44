@@ -34,6 +34,8 @@ SLEEP_HOOK="/usr/lib/systemd/system-sleep/sleep-battery"
 SLEEP_LOG="/var/log/sleep-battery.log"
 SLEEP_STATE="/run/sleep-battery.pre"
 BIN_DIR="/usr/local/bin"
+LIB_DIR="/usr/local/lib/suspend-then-hibernate"
+UPOWER_CONF="/etc/UPower/UPower.conf.d/60-suspend-then-hibernate.conf"
 USER_UNIT_DIR="/etc/systemd/user"
 USER_SERVICES=(lock-sleep sleep-notify)
 USB_GUARD_UNIT="/etc/systemd/system/usb-wake-guard.service"
@@ -183,6 +185,15 @@ remove_extras() {
     fi
 
     rm -f "${SLEEP_HOOK}" "${BIN_DIR}/sleep-report" "${SLEEP_LOG}" "${SLEEP_STATE}"
+    # Shared lock/idle helpers (the swayidle package, if installed, is left alone)
+    rm -rf "${LIB_DIR}"
+
+    # UPower "hibernate at 5%" drop-in (--battery-hibernate)
+    if [ -f "${UPOWER_CONF}" ]; then
+        rm -f "${UPOWER_CONF}"
+        systemctl try-restart upower.service 2>/dev/null || true
+        log_success "UPower battery-hibernate drop-in removed."
+    fi
 
     # Per-user notification bookmark
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
