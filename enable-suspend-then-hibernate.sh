@@ -19,12 +19,14 @@
 # - HibernateMode=shutdown: hibernation fully powers off (no S4 residual drain)
 # - The GNOME Suspend button / `systemctl suspend` also suspend-then-hibernate
 # - usb-wake-guard (optional): external USB devices cannot wake the machine
-# - lock-sleep (optional): on battery, sleep 30s after locking the screen
+# - lock-sleep (optional): on battery, sleep 30s after locking the screen (GNOME, COSMIC)
 # - Sleep battery report (optional): logs drain per sleep, notifies on unlock
+# - Battery hibernate (opt-in): hibernate at 5% battery while awake (UPower)
 # - Swapfile sized to installed RAM + 1GB (recreated if an existing one is too small)
 #
 # Usage: sudo bash enable-suspend-then-hibernate.sh [DELAY_MINUTES]
 #            [--swap-size=GB] [--no-lock-sleep] [--no-sleep-report] [--no-usb-guard]
+#            [--battery-hibernate]
 # ==============================================================================
 
 set -euo pipefail
@@ -43,6 +45,8 @@ SUSPEND_OVERRIDE_DIR="/etc/systemd/system/systemd-suspend.service.d"
 SUSPEND_OVERRIDE="${SUSPEND_OVERRIDE_DIR}/suspend-then-hibernate.conf"
 SLEEP_HOOK="/usr/lib/systemd/system-sleep/sleep-battery"
 BIN_DIR="/usr/local/bin"
+LIB_DIR="/usr/local/lib/suspend-then-hibernate"
+UPOWER_CONF="/etc/UPower/UPower.conf.d/60-suspend-then-hibernate.conf"
 USER_UNIT_DIR="/etc/systemd/user"
 SYSTEM_UNIT_DIR="/etc/systemd/system"
 FILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/files"
@@ -52,6 +56,8 @@ DELAY_ARG=""
 INSTALL_LOCK_SLEEP=true
 INSTALL_SLEEP_REPORT=true
 INSTALL_USB_GUARD=true
+INSTALL_BATTERY_HIBERNATE=false
+DESKTOP_KIND="other"   # gnome, cosmic or other
 
 # Colors for terminal output
 RED='\033[0;31m'
@@ -103,22 +109,30 @@ check_os_and_desktop() {
         log_success "Distribution: ${os_name}."
     fi
 
-    # 3. GNOME is required only for lock-sleep and the unlock notification
-    #    (they use GNOME's ScreenSaver and Mutter idle D-Bus APIs).
-    #    sudo drops XDG_CURRENT_DESKTOP, so look for the user's gnome-shell.
+    # 3. GNOME or COSMIC is required only for lock-sleep and the unlock
+    #    notification (they need the desktop's lock state and idle time).
+    #    sudo drops XDG_CURRENT_DESKTOP, so look for the user's session process.
     local user="${SUDO_USER:-}" desktop="unknown"
     if [ -n "${user}" ] && pgrep -u "${user}" -x gnome-shell &>/dev/null; then
         desktop="GNOME"
+    elif [ -n "${user}" ] && pgrep -u "${user}" -x cosmic-session &>/dev/null; then
+        desktop="COSMIC"
     elif [ -n "${user}" ] && pgrep -u "${user}" -x plasmashell &>/dev/null; then
         desktop="KDE Plasma"
     elif command -v gnome-shell &>/dev/null; then
         desktop="GNOME (installed, no running session found)"
+    elif command -v cosmic-session &>/dev/null; then
+        desktop="COSMIC (installed, no running session found)"
     fi
 
     if [[ "${desktop}" == GNOME* ]]; then
+        DESKTOP_KIND="gnome"
+        log_success "Desktop environment: ${desktop}."
+    elif [[ "${desktop}" == COSMIC* ]]; then
+        DESKTOP_KIND="cosmic"
         log_success "Desktop environment: ${desktop}."
     elif [ "${INSTALL_LOCK_SLEEP}" = true ] || [ "${INSTALL_SLEEP_REPORT}" = true ]; then
-        log_warn "Desktop environment: ${desktop}. lock-sleep and the unlock notification need GNOME;"
+        log_warn "Desktop environment: ${desktop}. lock-sleep and the unlock notification need GNOME or COSMIC;"
         log_warn "skipping them. Suspend-then-hibernate itself works on any desktop."
         INSTALL_LOCK_SLEEP=false
         INSTALL_SLEEP_REPORT=false
@@ -227,6 +241,7 @@ parse_args() {
             --no-lock-sleep)    INSTALL_LOCK_SLEEP=false ;;
             --no-sleep-report)  INSTALL_SLEEP_REPORT=false ;;
             --no-usb-guard)     INSTALL_USB_GUARD=false ;;
+            --battery-hibernate) INSTALL_BATTERY_HIBERNATE=true ;;
             --swap-size=*)
                 SWAP_GB="${arg#--swap-size=}"
                 SWAP_GB="${SWAP_GB%[Gg]}"
@@ -236,7 +251,7 @@ parse_args() {
                 fi
                 ;;
             -h|--help)
-                echo "Usage: sudo bash $0 [DELAY_MINUTES] [--swap-size=GB] [--no-lock-sleep] [--no-sleep-report] [--no-usb-guard]"
+                echo "Usage: sudo bash $0 [DELAY_MINUTES] [--swap-size=GB] [--no-lock-sleep] [--no-sleep-report] [--no-usb-guard] [--battery-hibernate]"
                 exit 0
                 ;;
             *)                  DELAY_ARG="${arg}" ;;
@@ -536,11 +551,33 @@ install_user_service() {
     user_systemctl restart "${name}.service"
 }
 
+# COSMIC has no D-Bus idle API; lock-sleep reads idle time through swayidle
+# (Wayland ext-idle-notify-v1). Without it lock-sleep still works but counts
+# the delay from lock/resume only.
+ensure_swayidle() {
+    [ "${DESKTOP_KIND}" = cosmic ] || return 0
+    command -v swayidle &>/dev/null && return 0
+    log_info "Installing swayidle (COSMIC idle detection for lock-sleep)..."
+    if dnf install -y swayidle &>/dev/null; then
+        log_success "swayidle installed."
+    else
+        log_warn "Could not install swayidle. lock-sleep will count 30s from lock/resume"
+        log_warn "instead of from your last input. Install it later with: sudo dnf install swayidle"
+        log_warn "(lock-sleep picks it up automatically, or run: systemctl --user restart lock-sleep)"
+    fi
+}
+
 install_extras() {
     mkdir -p "${USER_UNIT_DIR}"
 
+    # Lock/idle helpers shared by lock-sleep and sleep-notify.
+    if [ "${INSTALL_LOCK_SLEEP}" = true ] || [ "${INSTALL_SLEEP_REPORT}" = true ]; then
+        install -D -m 0644 "${FILES_DIR}/session-lib.sh" "${LIB_DIR}/session-lib.sh"
+    fi
+
     if [ "${INSTALL_LOCK_SLEEP}" = true ]; then
         log_info "Installing lock-sleep (sleep 30s after locking, on battery only)..."
+        ensure_swayidle
         install_user_service lock-sleep
         log_success "lock-sleep installed and enabled for all users."
     fi
@@ -566,7 +603,29 @@ install_extras() {
     if command -v restorecon &>/dev/null; then
         restorecon -F "${SLEEP_HOOK}" "${BIN_DIR}"/usb-wake-guard "${SYSTEM_UNIT_DIR}"/usb-wake-guard.service "${BIN_DIR}"/lock-sleep "${BIN_DIR}"/sleep-notify \
             "${BIN_DIR}"/sleep-report "${USER_UNIT_DIR}"/*.service 2>/dev/null || true
+        [ -d "${LIB_DIR}" ] && restorecon -RF "${LIB_DIR}" 2>/dev/null || true
     fi
+}
+
+# Awake laptops: UPower's default critical action fires at 2%. Hibernate at 5%
+# instead. (While suspended, systemd's suspend-then-hibernate already
+# hibernates at 5%.) UPower needs Low > Critical > Action, otherwise it silently
+# falls back to its defaults; Low stays at the stock 20%.
+configure_battery_hibernate() {
+    [ "${INSTALL_BATTERY_HIBERNATE}" = true ] || return 0
+    log_info "Configuring UPower to hibernate at 5% battery..."
+    mkdir -p "$(dirname "${UPOWER_CONF}")"
+    cat > "${UPOWER_CONF}" << 'INNER_EOF'
+# Installed by enable-suspend-then-hibernate.sh --battery-hibernate
+[UPower]
+UsePercentageForPolicy=true
+PercentageCritical=7
+PercentageAction=5
+CriticalPowerAction=Hibernate
+INNER_EOF
+    command -v restorecon &>/dev/null && restorecon -F "${UPOWER_CONF}" 2>/dev/null || true
+    systemctl try-restart upower.service || log_warn "Restart upower (or reboot) to apply ${UPOWER_CONF}."
+    log_success "Created ${UPOWER_CONF} (hibernate at 5% while awake; remove it with the disable script)."
 }
 
 verify_status() {
@@ -609,7 +668,12 @@ verify_status() {
     echo "  3. When waking from hibernation, enter your LUKS passphrase at boot; your session will restore."
     echo "  4. Dual-Boot rule: Never boot into Windows while Linux is hibernated. Always resume Linux first."
     if [ "${INSTALL_LOCK_SLEEP}" = true ]; then
-        echo "  5. On battery, locking the screen (Super+L) sleeps after 30s idle, and again if woken but left locked."
+        local lock_key="Super+L"
+        [ "${DESKTOP_KIND}" = cosmic ] && lock_key="Super+Escape"
+        echo "  5. On battery, locking the screen (${lock_key}) sleeps after 30s idle, and again if woken but left locked."
+    fi
+    if [ -f "${UPOWER_CONF}" ]; then
+        echo "  •  At 5% battery the machine hibernates, awake or asleep (${UPOWER_CONF})."
     fi
     if [ "${INSTALL_SLEEP_REPORT}" = true ]; then
         echo "  6. After waking, unlocking shows a battery-drain notification; run 'sleep-report' for history."
@@ -637,6 +701,7 @@ main() {
     configure_kernel_and_dracut
     configure_systemd
     install_extras
+    configure_battery_hibernate
     verify_status
 }
 
